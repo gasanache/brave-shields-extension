@@ -35,6 +35,56 @@
     return stripped;
   }
 
+  // Strip a parsed API response: the top level, a nested playerResponse, and the
+  // array form /youtubei/v1/get_watch uses ([{ playerResponse }, { ... }]).
+  function stripPlayerData(json: any): boolean {
+    if (!json || typeof json !== 'object') return false;
+    if (Array.isArray(json)) {
+      // One level only — get_watch is a short array of objects; don't walk big
+      // unrelated arrays on every JSON.parse.
+      let any = false;
+      for (const item of json) {
+        if (item && typeof item === 'object' && !Array.isArray(item) && stripPlayerData(item)) any = true;
+      }
+      return any;
+    }
+    let stripped = stripAds(json);
+    if (json.playerResponse && stripAds(json.playerResponse)) stripped = true;
+    return stripped;
+  }
+
+  // The ad-free request variants (yt-sabr-fix) borrow the shape of YouTube's
+  // muted previews, so the reply asks the player to start muted. Drop that flag
+  // so the user's own volume/mute setting applies, as on a normal watch page.
+  function clearMuteOnStart(json: any): boolean {
+    if (!json || typeof json !== 'object') return false;
+    if (Array.isArray(json)) {
+      let any = false;
+      for (const item of json) {
+        if (item && typeof item === 'object' && !Array.isArray(item) && clearMuteOnStart(item)) any = true;
+      }
+      return any;
+    }
+    let changed = false;
+    for (const pr of [json, json.playerResponse]) {
+      const audio = pr?.playerConfig?.audioConfig;
+      if (audio && typeof audio === 'object' && 'muteOnStart' in audio) {
+        delete audio.muteOnStart;
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
+  const API_PATHS = [
+    '/youtubei/v1/player',
+    '/youtubei/v1/next',
+    '/youtubei/v1/get_watch',
+    '/youtubei/v1/browse',
+    '/youtubei/v1/search',
+  ];
+  const PLAYER_PATHS = ['/youtubei/v1/player', '/youtubei/v1/next', '/youtubei/v1/get_watch'];
+
   // --- 2. Intercept ytInitialPlayerResponse ---
   let _ytInitialPlayerResponse: any = undefined;
   try {
@@ -46,6 +96,7 @@
       set(value) {
         if (value && typeof value === 'object') {
           if (stripAds(value)) notifyBlocked();
+          clearMuteOnStart(value);
         }
         _ytInitialPlayerResponse = value;
       },
@@ -109,24 +160,16 @@
     const response = await originalFetch.apply(this, args as any);
     const url = typeof args[0] === 'string' ? args[0] : args[0]?.url || '';
 
-    if (
-      url.includes('/youtubei/v1/player') ||
-      url.includes('/youtubei/v1/next') ||
-      url.includes('/youtubei/v1/browse') ||
-      url.includes('/youtubei/v1/search')
-    ) {
+    if (API_PATHS.some((p) => url.includes(p))) {
       try {
         const clone = response.clone();
         const json = await clone.json();
-        let modified = false;
-
-        if (stripAds(json)) modified = true;
-        if (json?.playerResponse && stripAds(json.playerResponse))
-          modified = true;
+        const modified = stripPlayerData(json);
+        const unmuted = clearMuteOnStart(json);
         stripResponseAds(json);
 
-        if (modified) {
-          notifyBlocked();
+        if (modified || unmuted) {
+          if (modified) notifyBlocked();
           return new Response(JSON.stringify(json), {
             status: response.status,
             statusText: response.statusText,
@@ -156,10 +199,7 @@
 
   XMLHttpRequest.prototype.send = function (...args: any[]) {
     const url = (this as any).__shieldsUrl || '';
-    if (
-      url.includes('/youtubei/v1/player') ||
-      url.includes('/youtubei/v1/next')
-    ) {
+    if (PLAYER_PATHS.some((p) => url.includes(p))) {
       this.addEventListener('readystatechange', function () {
         if (this.readyState === 4) {
           try {
@@ -170,8 +210,9 @@
             }
             const text = this.responseType === 'json' ? JSON.stringify(this.response) : this.responseText;
             const json = JSON.parse(text);
-            if (stripAds(json)) {
-              notifyBlocked();
+            const modified = stripPlayerData(json);
+            if (clearMuteOnStart(json) || modified) {
+              if (modified) notifyBlocked();
               const strippedStr = JSON.stringify(json);
               Object.defineProperty(this, 'responseText', {
                 value: strippedStr,
@@ -201,12 +242,11 @@
   JSON.parse = function (text: string, reviver?: any) {
     const result = originalParse.call(this, text, reviver);
     try {
+      // Player response is sometimes nested inside /next or /browse responses,
+      // or inside the array /get_watch returns
       if (result && typeof result === 'object') {
-        if (stripAds(result)) notifyBlocked();
-        // Player response is sometimes nested inside /next or /browse responses
-        if (result.playerResponse && typeof result.playerResponse === 'object') {
-          if (stripAds(result.playerResponse)) notifyBlocked();
-        }
+        if (stripPlayerData(result)) notifyBlocked();
+        clearMuteOnStart(result);
       }
     } catch {
       // Never break a parse — return the result as-is
